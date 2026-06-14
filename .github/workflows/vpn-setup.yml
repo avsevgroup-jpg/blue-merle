@@ -1,0 +1,133 @@
+name: VPS — WireGuard Setup
+
+on:
+  workflow_dispatch:
+    inputs:
+      clean_server:
+        description: 'Clean server before install (remove logs, unused packages)'
+        required: true
+        default: 'true'
+        type: boolean
+
+jobs:
+  setup-wireguard:
+    name: Install WireGuard on VPS
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Deploy WireGuard via SSH
+        uses: appleboy/ssh-action@v1.0.3
+        with:
+          host: ${{ secrets.VPS_HOST }}
+          username: ${{ secrets.VPS_USER }}
+          password: ${{ secrets.VPS_PASSWORD }}
+          port: 22
+          timeout: 600s
+          script_stop: true
+          script: |
+            bash -s < /dev/stdin << 'REMOTE_SCRIPT'
+            set -euo pipefail
+
+            export DEBIAN_FRONTEND=noninteractive
+            SERVER_IP="172.245.88.157"
+            WG_PORT=51820
+            WG_NETWORK="10.0.0"
+            NET_IF=$(ip route | grep default | awk '{print $5}' | head -1)
+
+            echo ">>> Network interface: $NET_IF"
+
+            # ── 1. Clean server ──────────────────────────────────────────────
+            if [ "${{ github.event.inputs.clean_server }}" = "true" ]; then
+              echo ">>> Cleaning server..."
+              apt-get autoremove -y --purge 2>/dev/null || true
+              apt-get autoclean -y 2>/dev/null || true
+              find /var/log -type f \( -name "*.log" -o -name "*.gz" -o -name "*.1" \) -delete 2>/dev/null || true
+              find /tmp -type f -delete 2>/dev/null || true
+              journalctl --rotate --vacuum-time=1s 2>/dev/null || true
+              echo ">>> Server cleaned."
+            fi
+
+            # ── 2. Update system ─────────────────────────────────────────────
+            echo ">>> Updating system packages..."
+            apt-get update -y
+            apt-get upgrade -y
+
+            # ── 3. Install WireGuard ─────────────────────────────────────────
+            echo ">>> Installing WireGuard..."
+            apt-get install -y wireguard wireguard-tools qrencode
+
+            # ── 4. Generate keys ─────────────────────────────────────────────
+            SERVER_PRIVATE=$(wg genkey)
+            SERVER_PUBLIC=$(echo "$SERVER_PRIVATE" | wg pubkey)
+            CLIENT_PRIVATE=$(wg genkey)
+            CLIENT_PUBLIC=$(echo "$CLIENT_PRIVATE" | wg pubkey)
+
+            # ── 5. Write server config ───────────────────────────────────────
+            mkdir -p /etc/wireguard
+            cat > /etc/wireguard/wg0.conf << EOF
+            [Interface]
+            PrivateKey = $SERVER_PRIVATE
+            Address = ${WG_NETWORK}.1/24
+            ListenPort = $WG_PORT
+            PostUp   = iptables -A FORWARD -i %i -j ACCEPT; iptables -A FORWARD -o %i -j ACCEPT; iptables -t nat -A POSTROUTING -o $NET_IF -j MASQUERADE
+            PostDown = iptables -D FORWARD -i %i -j ACCEPT; iptables -D FORWARD -o %i -j ACCEPT; iptables -t nat -D POSTROUTING -o $NET_IF -j MASQUERADE
+
+            [Peer]
+            PublicKey = $CLIENT_PUBLIC
+            AllowedIPs = ${WG_NETWORK}.2/32
+            EOF
+
+            chmod 600 /etc/wireguard/wg0.conf
+
+            # ── 6. Enable IP forwarding ──────────────────────────────────────
+            echo "net.ipv4.ip_forward=1" > /etc/sysctl.d/99-wireguard.conf
+            sysctl -p /etc/sysctl.d/99-wireguard.conf
+
+            # ── 7. Open firewall port ────────────────────────────────────────
+            if command -v ufw &>/dev/null; then
+              ufw allow $WG_PORT/udp
+              ufw allow OpenSSH
+            fi
+
+            # ── 8. Start WireGuard ───────────────────────────────────────────
+            systemctl enable wg-quick@wg0
+            systemctl restart wg-quick@wg0
+
+            # ── 9. Print client config ───────────────────────────────────────
+            CLIENT_CONF="[Interface]
+            PrivateKey = $CLIENT_PRIVATE
+            Address = ${WG_NETWORK}.2/24
+            DNS = 1.1.1.1, 8.8.8.8
+
+            [Peer]
+            PublicKey = $SERVER_PUBLIC
+            Endpoint = ${SERVER_IP}:${WG_PORT}
+            AllowedIPs = 0.0.0.0/0, ::/0
+            PersistentKeepalive = 25"
+
+            echo ""
+            echo "╔══════════════════════════════════════════════════════════════╗"
+            echo "║           WireGuard CLIENT CONFIG — save as wg0.conf        ║"
+            echo "╚══════════════════════════════════════════════════════════════╝"
+            echo "$CLIENT_CONF"
+            echo "══════════════════════════════════════════════════════════════"
+
+            # Save client config to file on server
+            echo "$CLIENT_CONF" > /root/wg-client.conf
+            echo ""
+            echo ">>> Client config also saved to /root/wg-client.conf on server"
+
+            # QR code for mobile apps
+            echo ""
+            echo ">>> QR code for WireGuard mobile app:"
+            echo "$CLIENT_CONF" | qrencode -t ansiutf8 2>/dev/null || echo "(qrencode not available)"
+
+            echo ""
+            systemctl status wg-quick@wg0 --no-pager
+            echo ""
+            echo "✓ WireGuard setup complete!"
+            REMOTE_SCRIPT
